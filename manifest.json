@@ -3,7 +3,7 @@
   "name": "RAR/CBR アーカイブハンドラ",
   "description": "RAR・CBR 書庫をバーチャル展開して内部の画像・動画ファイルをライブラリに登録します。Native Runtime で動作し、公式 UnRAR（フリーウェア）をサイドカーとして同梱しています。",
   "author": "WhiteCanvas Dev",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "minAppVersion": "0.1.0",
   "type": "plugin",
   "runtime": "native",
