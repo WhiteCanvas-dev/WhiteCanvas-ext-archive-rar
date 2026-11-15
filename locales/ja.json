@@ -1,0 +1,4 @@
+{
+  "archiveRar.manifest.name": "RAR/CBR アーカイブハンドラ",
+  "archiveRar.manifest.description": "RAR・CBR 書庫をバーチャル展開して内部の画像・動画ファイルをライブラリに登録します。Native Runtime で動作し、公式 UnRAR（フリーウェア）をサイドカーとして同梱しています。"
+}

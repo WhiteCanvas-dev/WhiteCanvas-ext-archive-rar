@@ -1,9 +1,12 @@
 {
   "id": "archive-rar",
   "name": "RAR/CBR アーカイブハンドラ",
+  "nameKey": "archiveRar.manifest.name",
   "description": "RAR・CBR 書庫をバーチャル展開して内部の画像・動画ファイルをライブラリに登録します。Native Runtime で動作し、公式 UnRAR（フリーウェア）をサイドカーとして同梱しています。",
+  "descriptionKey": "archiveRar.manifest.description",
+  "locales": { "ja": "locales/ja.json", "en": "locales/en.json" },
   "author": "WhiteCanvas Dev",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "minAppVersion": "0.1.0",
   "type": "plugin",
   "runtime": "native",
