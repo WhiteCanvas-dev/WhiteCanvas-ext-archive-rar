@@ -166,10 +166,10 @@ fn parse_unrar_list(output: &str) -> Vec<(String, i64)> {
             continue; // ディレクトリ
         }
         let Ok(size) = cols[1].parse::<i64>() else { continue };
-        // ファイル名（属性/サイズ/日付/時刻の4トークンより後ろの残り全部を結合）。
-        // ファイル名自体に連続スペースが含まれる場合は単一スペースに潰れるが、
-        // 実運用上のアーカイブファイル名でその形は稀なため許容する
-        let name = cols[4..].join(" ");
+        // ファイル名は、属性/サイズ/日付/時刻の 4 トークンより後ろを元の行から切り出す。
+        // トークンを空白 1 つで結合すると、名前の中の連続した空白が潰れて別の名前になり、その名前で `p` を頼むと
+        // 見つからず失敗していた（実ライブラリで「ツノありっ！  第04巻」のような名前が実際にある）
+        let Some(name) = rest_after_tokens(line, 4) else { continue };
         if name.is_empty() {
             continue;
         }
@@ -178,12 +178,26 @@ fn parse_unrar_list(output: &str) -> Vec<(String, i64)> {
     out
 }
 
+/// 行の先頭から空白で区切ったトークンを n 個飛ばし、その後ろ（間の空白も含めて元のまま。行末の空白だけ落とす）を返す
+fn rest_after_tokens(line: &str, n: usize) -> Option<String> {
+    let mut rest = line;
+    for _ in 0..n {
+        rest = rest.trim_start();
+        let end = rest.find(char::is_whitespace)?;
+        rest = &rest[end..];
+    }
+    Some(rest.trim_start().trim_end().to_string())
+}
+
 fn handle_list_entries(params: &Value) -> Result<Value, String> {
     let path = params.get("path").and_then(|v| v.as_str()).ok_or("path が必要です")?;
     let unrar = unrar_path()?;
 
+    // -scfr: パイプへの出力を UTF-8 にする。付けないと Windows の unrar はシステムのコードページ（日本語なら Shift_JIS）で
+    // 出すので、UTF-8 として読むと日本語の名前が化け、その名前で `p` を頼んでも見つからず失敗していた（exit 10）
     let output = Command::new(&unrar)
         .arg("l")
+        .arg("-scfr")
         .arg(path)
         .output()
         .map_err(|e| format!("unrar 起動失敗: {e}"))?;
@@ -271,6 +285,18 @@ Details: RAR 5\n\
             ],
             "ディレクトリ(subdir)は除外され、ファイル名・サイズが正しく取れること"
         );
+    }
+
+    #[test]
+    fn keeps_consecutive_spaces_in_names() {
+        // 名前の中の連続した空白は、そのまま残す（潰すと別の名前になり、その名前で読めない）
+        let output = concat!(
+            " Attributes       Size     Date    Time   Name\n",
+            "----------- ----------  ---------- -----  ----\n",
+            " ..A....        1024  2011-11-26 03:59  dir  two/page 001.jpg\n",
+            "----------- ----------  ---------- -----  ----\n",
+        );
+        assert_eq!(parse_unrar_list(output), vec![("dir  two/page 001.jpg".to_string(), 1024)]);
     }
 
     #[test]
