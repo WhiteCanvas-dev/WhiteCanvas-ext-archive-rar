@@ -118,7 +118,7 @@ struct ArchiveEntryOut {
     has_video: bool,
 }
 
-const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "bmp", "tiff"];
+const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "bmp", "tiff", "avif"];
 const VIDEO_EXTS: &[&str] = &["mp4", "mov", "avi", "mkv", "webm"];
 
 fn classify(entry_path: &str) -> Option<&'static str> {
@@ -139,18 +139,16 @@ fn classify(entry_path: &str) -> Option<&'static str> {
 /// `unrar l <path>` の出力（属性 / サイズ / 日付 / 時刻 / 名前 の列）をパースする。
 /// 区切り線（"---" で始まる行）に挟まれた範囲だけがエントリ行。
 /// 属性の先頭が 'd' のものはディレクトリなので除外する。
+/// 分割された書庫を `-v` で読むと巻ごとに表が並ぶので、区切り線のたびに表の中 / 外を切り替えてすべての表を読み、
+/// 巻をまたぐファイル（両方の表に出る）は 1 つにまとめる（T243）
 fn parse_unrar_list(output: &str) -> Vec<(String, i64)> {
     let mut in_table = false;
-    let mut sep_count = 0;
-    let mut out = Vec::new();
+    let mut out: Vec<(String, i64)> = Vec::new();
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
 
     for line in output.lines() {
         if line.trim_start().starts_with("---") {
-            sep_count += 1;
-            in_table = sep_count == 1; // 1本目の区切り線の後から表の中
-            if sep_count >= 2 {
-                break; // 2本目の区切り線で終了（末尾の合計行より前）
-            }
+            in_table = !in_table; // 表は見出しの下と合計の上の区切り線に挟まれている
             continue;
         }
         if !in_table {
@@ -173,9 +171,51 @@ fn parse_unrar_list(output: &str) -> Vec<(String, i64)> {
         if name.is_empty() {
             continue;
         }
-        out.push((name, size));
+        match seen.get(&name) {
+            // 巻をまたぐファイル: 大きいほうの大きさを残す
+            Some(&i) => out[i].1 = out[i].1.max(size),
+            None => {
+                seen.insert(name.clone(), out.len());
+                out.push((name, size));
+            }
+        }
     }
     out
+}
+
+/// 分割された書庫の 2 つ目以降（`<名前>.part2.rar` など）なら、同じフォルダの 1 つ目の巻（`.part1.rar`。桁数は同じ）を返す（T243）。
+/// 2 つ目以降は 1 つ目の続きなので単独では読めない（`Unexpected end of archive`）。1 つ目が無ければ None（そのまま読む）
+fn first_volume(path: &str) -> Option<String> {
+    let first = first_volume_name(path)?;
+    if Path::new(&first).exists() {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+/// 2 つ目以降の巻の名前から、1 つ目の巻の名前を作る（ファイルがあるかは見ない）
+fn first_volume_name(path: &str) -> Option<String> {
+    let lower = path.to_ascii_lowercase();
+    if !lower.ends_with(".rar") {
+        return None;
+    }
+    let stem_end = path.len() - 4;
+    let idx = lower[..stem_end].rfind(".part")?;
+    let digits = &path[idx + 5..stem_end];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u64 = digits.parse().ok()?;
+    if n <= 1 {
+        return None;
+    }
+    Some(format!("{}{:0width$}{}", &path[..idx + 5], 1, &path[stem_end..], width = digits.len()))
+}
+
+/// 読む書庫: 分割された書庫の 2 つ目以降なら 1 つ目の巻（unrar は 1 つ目から続きの巻を順に読む）
+fn volume_path(path: &str) -> String {
+    first_volume(path).unwrap_or_else(|| path.to_string())
 }
 
 /// 行の先頭から空白で区切ったトークンを n 個飛ばし、その後ろ（間の空白も含めて元のまま。行末の空白だけ落とす）を返す
@@ -195,12 +235,22 @@ fn handle_list_entries(params: &Value) -> Result<Value, String> {
 
     // -scfr: パイプへの出力を UTF-8 にする。付けないと Windows の unrar はシステムのコードページ（日本語なら Shift_JIS）で
     // 出すので、UTF-8 として読むと日本語の名前が化け、その名前で `p` を頼んでも見つからず失敗していた（exit 10）
-    let output = Command::new(&unrar)
-        .arg("l")
-        .arg("-scfr")
-        .arg(path)
-        .output()
-        .map_err(|e| format!("unrar 起動失敗: {e}"))?;
+    // -v: 分割された書庫は続きの巻まで一覧する（1 つ目の巻だけだと、その巻に入っている分しか出なかった。T243）
+    let path = volume_path(path);
+    let list = |all_volumes: bool| {
+        let mut c = Command::new(&unrar);
+        c.arg("l");
+        if all_volumes {
+            c.arg("-v");
+        }
+        c.arg("-scfr").arg(&path).output().map_err(|e| format!("unrar 起動失敗: {e}"))
+    };
+    let mut output = list(true)?;
+    // 続きの巻が無い（欠けている）と -v は「Cannot find volume」で失敗するので、その巻だけで一覧し直す
+    // （前は -v を付けずに、その巻に入っている分を出せていた）
+    if !output.status.success() {
+        output = list(false)?;
+    }
     if !output.status.success() {
         return Err(format!(
             "unrar l 失敗 (exit={:?}): {}",
@@ -233,11 +283,13 @@ fn handle_read_entry(params: &Value) -> Result<Value, String> {
     let entry_path = params.get("entryPath").and_then(|v| v.as_str()).ok_or("entryPath が必要です")?;
     let unrar = unrar_path()?;
 
-    // p: 指定エントリの内容を標準出力へ。-inul でバナー等のメッセージを抑制する
+    // p: 指定エントリの内容を標準出力へ。-inul でバナー等のメッセージを抑制する。
+    // 分割された書庫の 2 つ目以降は 1 つ目の巻から読む（巻をまたぐファイルも続きの巻を順に読む。T243）
+    let path = volume_path(path);
     let output = Command::new(&unrar)
         .arg("p")
         .arg("-inul")
-        .arg(path)
+        .arg(&path)
         .arg(entry_path)
         .output()
         .map_err(|e| format!("unrar 起動失敗: {e}"))?;
@@ -297,6 +349,47 @@ Details: RAR 5\n\
             "----------- ----------  ---------- -----  ----\n",
         );
         assert_eq!(parse_unrar_list(output), vec![("dir  two/page 001.jpg".to_string(), 1024)]);
+    }
+
+    #[test]
+    fn reads_every_volume_table_and_merges_split_files() {
+        // `unrar l -v` の出力: 巻ごとに表が並び、巻をまたぐファイル（b.jpg）は両方に出る
+        let output = concat!(
+            "Archive: x.part1.rar\n",
+            " Attributes       Size     Date    Time   Name\n",
+            "----------- ----------  ---------- -----  ----\n",
+            "    ..A....       100  2010-09-09 21:21  book/a.jpg\n",
+            "    ..A....       150  2010-09-09 21:21  book/b.jpg\n",
+            "----------- ----------  ---------- -----  ----\n",
+            "                  250  volume 1          2\n",
+            "\n",
+            "Archive: x.part2.rar\n",
+            " Attributes       Size     Date    Time   Name\n",
+            "----------- ----------  ---------- -----  ----\n",
+            "    ..A....       200  2010-09-09 21:21  book/b.jpg\n",
+            "    ..A....       300  2010-09-09 21:21  book/c.jpg\n",
+            "----------- ----------  ---------- -----  ----\n",
+            "                  500  volume 2          2\n",
+        );
+        assert_eq!(
+            parse_unrar_list(output),
+            vec![
+                ("book/a.jpg".to_string(), 100),
+                ("book/b.jpg".to_string(), 200),
+                ("book/c.jpg".to_string(), 300),
+            ]
+        );
+    }
+
+    #[test]
+    fn finds_first_volume_name() {
+        assert_eq!(first_volume_name(r"D:\a\Book.part2.rar").as_deref(), Some(r"D:\a\Book.part1.rar"));
+        assert_eq!(first_volume_name(r"D:\a\Book.part03.rar").as_deref(), Some(r"D:\a\Book.part01.rar"));
+        assert_eq!(first_volume_name(r"D:\a\Book.PART2.RAR").as_deref(), Some(r"D:\a\Book.PART1.RAR"));
+        assert_eq!(first_volume_name(r"D:\a\Book.part1.rar"), None);
+        assert_eq!(first_volume_name(r"D:\a\Book.rar"), None);
+        assert_eq!(first_volume_name(r"D:\a\Book.partX.rar"), None);
+        assert_eq!(first_volume_name(r"D:\a\Book.part2.zip"), None);
     }
 
     #[test]
