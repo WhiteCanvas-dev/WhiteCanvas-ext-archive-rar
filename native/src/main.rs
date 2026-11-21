@@ -143,14 +143,25 @@ fn classify(entry_path: &str) -> Option<&'static str> {
 /// 巻をまたぐファイル（両方の表に出る）は 1 つにまとめる（T243）
 fn parse_unrar_list(output: &str) -> Vec<(String, i64)> {
     let mut in_table = false;
+    // 直前の行が表の見出し（Attributes … Name）か。書庫のコメントにも「----」の行があり、どの「---」でも表を開け閉めすると
+    // コメントの中で表が始まったことになり、本物の表を表の外として読み飛ばしていた（T254。-c- でコメントは出さないが、念のため）
+    let mut after_header = false;
     let mut out: Vec<(String, i64)> = Vec::new();
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
 
     for line in output.lines() {
         if line.trim_start().starts_with("---") {
-            in_table = !in_table; // 表は見出しの下と合計の上の区切り線に挟まれている
+            // 表は見出しの下と合計の上の区切り線に挟まれている（-v では巻ごとに表が出る）
+            if in_table {
+                in_table = false;
+            } else if after_header {
+                in_table = true;
+            }
+            after_header = false;
             continue;
         }
+        let trimmed = line.trim();
+        after_header = !in_table && trimmed.starts_with("Attributes") && trimmed.ends_with("Name");
         if !in_table {
             continue;
         }
@@ -235,6 +246,7 @@ fn handle_list_entries(params: &Value) -> Result<Value, String> {
 
     // -scfr: パイプへの出力を UTF-8 にする。付けないと Windows の unrar はシステムのコードページ（日本語なら Shift_JIS）で
     // 出すので、UTF-8 として読むと日本語の名前が化け、その名前で `p` を頼んでも見つからず失敗していた（exit 10）
+    // -c-: 書庫のコメントを出さない（コメントに「----」の行があると一覧の表の区切りと取り違えていた。T254）
     // -v: 分割された書庫は続きの巻まで一覧する（1 つ目の巻だけだと、その巻に入っている分しか出なかった。T243）
     let path = volume_path(path);
     let list = |all_volumes: bool| {
@@ -243,7 +255,7 @@ fn handle_list_entries(params: &Value) -> Result<Value, String> {
         if all_volumes {
             c.arg("-v");
         }
-        c.arg("-scfr").arg(&path).output().map_err(|e| format!("unrar 起動失敗: {e}"))
+        c.arg("-scfr").arg("-c-").arg(&path).output().map_err(|e| format!("unrar 起動失敗: {e}"))
     };
     let mut output = list(true)?;
     // 続きの巻が無い（欠けている）と -v は「Cannot find volume」で失敗するので、その巻だけで一覧し直す
@@ -307,6 +319,33 @@ fn handle_read_entry(params: &Value) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn archive_comment_with_dashes_is_not_a_table() {
+        // 書庫のコメントに区切り線がある一覧（実ライブラリの書庫で実際にある形。名前は差し替え）
+        let out = r"
+UNRAR 7.23 x64 freeware
+
+Archive comment:
+Site.example
+
+----------------------------------
+ 
+----------------------------------
+
+Archive: C:\a.rar
+Details: RAR 1.5
+
+ Attributes       Size     Date    Time   Name
+----------- ----------  ---------- -----  ----
+    ..A....    1073839  2009-06-10 00:02  dir\000a.jpg
+    ..A....       2048  2009-06-10 00:02  dir\000b.jpg
+----------- ----------  ---------- -----  ----
+             1075887                    3
+";
+        let list = parse_unrar_list(out);
+        assert_eq!(list, vec![(r"dir\000a.jpg".to_string(), 1073839), (r"dir\000b.jpg".to_string(), 2048)]);
+    }
+
     use super::*;
 
     #[test]
