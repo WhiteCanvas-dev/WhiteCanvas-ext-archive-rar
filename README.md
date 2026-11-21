@@ -23,7 +23,8 @@ Lets WhiteCanvas handle RAR and CBR archives the same way as ZIP. The images and
 - Restart WhiteCanvas after installing it. Files with these extensions are recognized from the next launch. If RAR files already in a source don't appear, rescan the source.
 - The "Virtual expand..." menu and automatic expansion come from the core ZIP/CBZ archive handler (`archive-zip`). Keep it enabled.
 - Split archives (`<name>.part1.rar`, `<name>.part2.rar`, …) are read from the first volume through all volumes, whichever volume you open (if a later volume is missing, only what that volume holds is shown).
-- Password-protected archives are not supported.
+- Password-protected archives can't be read (entering a password is not supported). They are not treated as errors: the list shows "Password protected", and you can find them with `thumb:encrypted` in search.
+- For truncated or damaged archives, the images that can be read are used for the cover and pages.
 - The archive file itself is left unchanged.
 - This extension is not bundled with WhiteCanvas. Install it from Browse in the Extension panel.
 

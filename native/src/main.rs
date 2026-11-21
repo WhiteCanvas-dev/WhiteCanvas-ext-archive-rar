@@ -142,6 +142,14 @@ fn classify(entry_path: &str) -> Option<&'static str> {
 /// 分割された書庫を `-v` で読むと巻ごとに表が並ぶので、区切り線のたびに表の中 / 外を切り替えてすべての表を読み、
 /// 巻をまたぐファイル（両方の表に出る）は 1 つにまとめる（T243）
 fn parse_unrar_list(output: &str) -> Vec<(String, i64)> {
+    parse_unrar_list_ex(output).0
+}
+
+/// [`parse_unrar_list`] と同じ読み方で、パスワードの掛かったファイルの数も返す（T256）。
+/// 名前を隠していない暗号化の書庫では、`unrar l` はパスワードの掛かったファイルの行の先頭に `*` を付ける
+/// （`*   ..A....  760981  2011-06-04 15:33  dir\001.jpg`）。そういう行は読めないので一覧に入れず、数だけ数える
+fn parse_unrar_list_ex(output: &str) -> (Vec<(String, i64)>, usize) {
+    let mut encrypted = 0usize;
     let mut in_table = false;
     // 直前の行が表の見出し（Attributes … Name）か。書庫のコメントにも「----」の行があり、どの「---」でも表を開け閉めすると
     // コメントの中で表が始まったことになり、本物の表を表の外として読み飛ばしていた（T254。-c- でコメントは出さないが、念のため）
@@ -170,9 +178,15 @@ fn parse_unrar_list(output: &str) -> Vec<(String, i64)> {
         if cols.len() < 5 {
             continue;
         }
+        if cols[0] == "*" {
+            encrypted += 1;
+            continue;
+        }
         let attrs = cols[0];
-        if attrs.to_ascii_lowercase().starts_with('d') {
-            continue; // ディレクトリ
+        // フォルダ: Unix の形（drwxr-xr-x）は先頭が d、Windows の形（...D...）は D を含む。
+        // Windows の形のフォルダの行を読み飛ばしていなかった（一覧には出ないが、空かどうかの判断を誤っていた。T256）
+        if attrs.starts_with('d') || attrs.contains('D') {
+            continue;
         }
         let Ok(size) = cols[1].parse::<i64>() else { continue };
         // ファイル名は、属性/サイズ/日付/時刻の 4 トークンより後ろを元の行から切り出す。
@@ -191,7 +205,7 @@ fn parse_unrar_list(output: &str) -> Vec<(String, i64)> {
             }
         }
     }
-    out
+    (out, encrypted)
 }
 
 /// 分割された書庫の 2 つ目以降（`<名前>.part2.rar` など）なら、同じフォルダの 1 つ目の巻（`.part1.rar`。桁数は同じ）を返す（T243）。
@@ -240,6 +254,15 @@ fn rest_after_tokens(line: &str, n: usize) -> Option<String> {
     Some(rest.trim_start().trim_end().to_string())
 }
 
+/// パスワード付きの書庫のときに返すエラー。本体はこの語で「パスワード付き」と見分ける（T256。zip・7z も同じ語）
+const PASSWORD_REQUIRED: &str = "password_required";
+
+/// unrar がパスワードで失敗したか。終了コード 11 は「パスワードが違う」（unrar の説明書き）。
+/// 名前まで隠した書庫で -p- を付けたときの出方は試していないので、メッセージの password も見る（推測）
+fn is_password_error(code: Option<i32>, stderr: &str) -> bool {
+    code == Some(11) || stderr.to_ascii_lowercase().contains("password")
+}
+
 fn handle_list_entries(params: &Value) -> Result<Value, String> {
     let path = params.get("path").and_then(|v| v.as_str()).ok_or("path が必要です")?;
     let unrar = unrar_path()?;
@@ -247,6 +270,7 @@ fn handle_list_entries(params: &Value) -> Result<Value, String> {
     // -scfr: パイプへの出力を UTF-8 にする。付けないと Windows の unrar はシステムのコードページ（日本語なら Shift_JIS）で
     // 出すので、UTF-8 として読むと日本語の名前が化け、その名前で `p` を頼んでも見つからず失敗していた（exit 10）
     // -c-: 書庫のコメントを出さない（コメントに「----」の行があると一覧の表の区切りと取り違えていた。T254）
+    // -p-: パスワードを尋ねない（名前まで隠した書庫で入力を待たないように。T256）
     // -v: 分割された書庫は続きの巻まで一覧する（1 つ目の巻だけだと、その巻に入っている分しか出なかった。T243）
     let path = volume_path(path);
     let list = |all_volumes: bool| {
@@ -255,7 +279,7 @@ fn handle_list_entries(params: &Value) -> Result<Value, String> {
         if all_volumes {
             c.arg("-v");
         }
-        c.arg("-scfr").arg("-c-").arg(&path).output().map_err(|e| format!("unrar 起動失敗: {e}"))
+        c.arg("-scfr").arg("-c-").arg("-p-").arg(&path).output().map_err(|e| format!("unrar 起動失敗: {e}"))
     };
     let mut output = list(true)?;
     // 続きの巻が無い（欠けている）と -v は「Cannot find volume」で失敗するので、その巻だけで一覧し直す
@@ -263,16 +287,20 @@ fn handle_list_entries(params: &Value) -> Result<Value, String> {
     if !output.status.success() {
         output = list(false)?;
     }
-    if !output.status.success() {
-        return Err(format!(
-            "unrar l 失敗 (exit={:?}): {}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let entries = parse_unrar_list(&stdout);
-
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && is_password_error(output.status.code(), &stderr) {
+        return Err(PASSWORD_REQUIRED.to_string());
+    }
+    let (entries, encrypted) = parse_unrar_list_ex(&stdout);
+    if !output.status.success() {
+        // 途中で切れた・壊れた書庫は、unrar が読めた所までの一覧を出してから失敗する（本番で 89〜843 枚が出ていた。T256）。
+        // 読めた所までを返す（表紙・ページはそこまで読める）。1 件も読めなければ今までどおり失敗
+        if entries.is_empty() {
+            return Err(format!("unrar l 失敗 (exit={:?}): {}", output.status.code(), stderr));
+        }
+        eprintln!("[archive-rar] 一覧が途中で止まったので、読めた {} 件を返す: {}", entries.len(), stderr.trim());
+    }
     let mut out = Vec::new();
     for (entry_path, size) in entries {
         if entry_path.starts_with("__MACOSX/") || entry_path.ends_with("/.DS_Store") || entry_path == ".DS_Store" {
@@ -286,6 +314,11 @@ fn handle_list_entries(params: &Value) -> Result<Value, String> {
             has_image: media_type == "image",
             has_video: media_type == "video",
         });
+    }
+    // パスワードの掛かったファイルのほかに読める画像・動画が無いなら、パスワード付きとして知らせる。
+    // 本体は「画像なし」ではなく「パスワード付き」と出す（T256）
+    if encrypted > 0 && out.is_empty() {
+        return Err(PASSWORD_REQUIRED.to_string());
     }
     serde_json::to_value(out).map_err(|e| e.to_string())
 }
@@ -301,10 +334,14 @@ fn handle_read_entry(params: &Value) -> Result<Value, String> {
     let output = Command::new(&unrar)
         .arg("p")
         .arg("-inul")
+        .arg("-p-")
         .arg(&path)
         .arg(entry_path)
         .output()
         .map_err(|e| format!("unrar 起動失敗: {e}"))?;
+    if !output.status.success() && is_password_error(output.status.code(), &String::from_utf8_lossy(&output.stderr)) {
+        return Err(PASSWORD_REQUIRED.to_string());
+    }
     if !output.status.success() {
         return Err(format!(
             "unrar p 失敗 (exit={:?}, entry={entry_path})",
@@ -319,6 +356,45 @@ fn handle_read_entry(params: &Value) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn encrypted_rows_are_counted_and_not_listed() {
+        // 名前を隠していない暗号化の書庫（本番の書庫と同じ形。名前は差し替え）
+        let out = r"
+Archive: C:\a.rar
+Details: RAR 1.5
+
+ Attributes       Size     Date    Time   Name
+----------- ----------  ---------- -----  ----
+*   ..A....     760981  2011-06-04 15:33  dir\001.jpg
+*   ..A....     730875  2011-06-04 15:33  dir\002.jpg
+    ...D...          0  2011-06-04 15:44  dir
+----------- ----------  ---------- -----  ----
+             1491856                    3
+";
+        let (list, encrypted) = parse_unrar_list_ex(out);
+        assert!(list.is_empty());
+        assert_eq!(encrypted, 2);
+    }
+
+    #[test]
+    fn truncated_listing_keeps_the_entries_read_so_far() {
+        // 途中で切れた書庫は、合計の行も閉じる区切り線も無いまま終わる
+        let out = r"
+ Attributes       Size     Date    Time   Name
+----------- ----------  ---------- -----  ----
+    ..A....    1073839  2009-06-10 00:02  dir\000a.jpg
+    ..A....       2048  2009-06-10 00:02  dir\000b.jpg
+";
+        assert_eq!(parse_unrar_list(out).len(), 2);
+    }
+
+    #[test]
+    fn password_errors_are_recognized() {
+        assert!(is_password_error(Some(11), ""));
+        assert!(is_password_error(Some(1), "Incorrect password for a.jpg"));
+        assert!(!is_password_error(Some(1), "Unexpected end of archive"));
+    }
+
     #[test]
     fn archive_comment_with_dashes_is_not_a_table() {
         // 書庫のコメントに区切り線がある一覧（実ライブラリの書庫で実際にある形。名前は差し替え）
