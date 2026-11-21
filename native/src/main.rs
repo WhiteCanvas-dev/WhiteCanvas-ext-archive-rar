@@ -141,6 +141,7 @@ fn classify(entry_path: &str) -> Option<&'static str> {
 /// 属性の先頭が 'd' のものはディレクトリなので除外する。
 /// 分割された書庫を `-v` で読むと巻ごとに表が並ぶので、区切り線のたびに表の中 / 外を切り替えてすべての表を読み、
 /// 巻をまたぐファイル（両方の表に出る）は 1 つにまとめる（T243）
+#[cfg(test)]
 fn parse_unrar_list(output: &str) -> Vec<(String, i64)> {
     parse_unrar_list_ex(output).0
 }
@@ -258,9 +259,25 @@ fn rest_after_tokens(line: &str, n: usize) -> Option<String> {
 const PASSWORD_REQUIRED: &str = "password_required";
 
 /// unrar がパスワードで失敗したか。終了コード 11 は「パスワードが違う」（unrar の説明書き）。
-/// 名前まで隠した書庫で -p- を付けたときの出方は試していないので、メッセージの password も見る（推測）
+/// 名前まで隠した書庫で -p- を付けたときの出方は試していないので、メッセージの言い回しも見る（推測）。
+/// メッセージには書庫やファイルの名前も出るので、password という語だけでは見ない（名前に含まれることがある。T257）
 fn is_password_error(code: Option<i32>, stderr: &str) -> bool {
-    code == Some(11) || stderr.to_ascii_lowercase().contains("password")
+    let e = stderr.to_ascii_lowercase();
+    code == Some(11)
+        || ["incorrect password", "password is incorrect", "wrong password", "enter password", "password required"]
+            .iter()
+            .any(|p| e.contains(p))
+}
+
+/// `unrar p` の失敗が、取り出したファイルの後ろ（書庫の残り）の壊れだけによるものか（T257）。
+/// unrar は目的のファイルを出し終えたあとも書庫の見出しを読み進め、途中で切れた・壊れた書庫では
+/// `Unexpected end of archive` / `Corrupt header is found` で失敗の終了コードを返す（本番の 3 件で、画像は最後まで出ていた）。
+/// ファイルそのものの誤り（checksum error・CRC）があるときは、出た中身も壊れているので使わない
+fn only_trailing_damage(stderr: &str) -> bool {
+    let e = stderr.to_ascii_lowercase();
+    let trailing = e.contains("unexpected end of archive") || e.contains("corrupt header");
+    let entry_broken = e.contains("checksum error") || e.contains("crc failed") || e.contains("is corrupt");
+    trailing && !entry_broken
 }
 
 fn handle_list_entries(params: &Value) -> Result<Value, String> {
@@ -328,21 +345,26 @@ fn handle_read_entry(params: &Value) -> Result<Value, String> {
     let entry_path = params.get("entryPath").and_then(|v| v.as_str()).ok_or("entryPath が必要です")?;
     let unrar = unrar_path()?;
 
-    // p: 指定エントリの内容を標準出力へ。-inul でバナー等のメッセージを抑制する。
+    // p: 指定エントリの内容を標準出力へ。-ierr でバナーや進み具合などのメッセージを標準エラーに回す
+    // （以前は -inul で全部出さなかった。失敗の理由を見るために、標準出力には中身だけ・標準エラーに理由。T257）
     // 分割された書庫の 2 つ目以降は 1 つ目の巻から読む（巻をまたぐファイルも続きの巻を順に読む。T243）
     let path = volume_path(path);
     let output = Command::new(&unrar)
         .arg("p")
-        .arg("-inul")
+        .arg("-ierr")
         .arg("-p-")
         .arg(&path)
         .arg(entry_path)
         .output()
         .map_err(|e| format!("unrar 起動失敗: {e}"))?;
-    if !output.status.success() && is_password_error(output.status.code(), &String::from_utf8_lossy(&output.stderr)) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && is_password_error(output.status.code(), &stderr) {
         return Err(PASSWORD_REQUIRED.to_string());
     }
-    if !output.status.success() {
+    if !output.status.success() && !output.stdout.is_empty() && only_trailing_damage(&stderr) {
+        // 目的のファイルは出し終えていて、壊れているのは書庫の後ろだけ。出た中身を使う
+        eprintln!("[archive-rar] 書庫の後ろが壊れているが、{entry_path} は取り出せた");
+    } else if !output.status.success() {
         return Err(format!(
             "unrar p 失敗 (exit={:?}, entry={entry_path})",
             output.status.code()
@@ -393,6 +415,19 @@ Details: RAR 1.5
         assert!(is_password_error(Some(11), ""));
         assert!(is_password_error(Some(1), "Incorrect password for a.jpg"));
         assert!(!is_password_error(Some(1), "Unexpected end of archive"));
+        // 名前に password を含むだけのファイルは、パスワード付きではない
+        assert!(!is_password_error(Some(1), "------ Printing password_list.jpg\nUnexpected end of archive"));
+    }
+
+    #[test]
+    fn trailing_damage_is_told_apart_from_a_broken_entry() {
+        // 本番の途中で切れた書庫の出方（-ierr）
+        assert!(only_trailing_damage("Extracting from a.rar\n------ Printing dir\\0001.jpg\n  3%\nUnexpected end of archive\nTotal error : 1"));
+        assert!(only_trailing_damage("Corrupt header is found\nTotal error : 1"));
+        // ファイルそのものが壊れているときは使わない
+        assert!(!only_trailing_damage("dir\\0001.jpg : checksum error\nUnexpected end of archive"));
+        // ほかの失敗（開けない等）も使わない
+        assert!(!only_trailing_damage("Cannot open a.rar"));
     }
 
     #[test]
