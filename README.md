@@ -26,7 +26,7 @@ Lets WhiteCanvas handle RAR and CBR archives the same way as ZIP. The images and
 - Password-protected archives can't be read (entering a password is not supported). They are not treated as errors: the list shows "Password protected", and you can find them with `thumb:encrypted` in search.
 - For truncated or damaged archives, the images that can be read are used for the cover and pages.
 - The archive file itself is left unchanged.
-- This extension is not bundled with WhiteCanvas. Install it from Browse in the Extension panel.
+- This extension is bundled with WhiteCanvas as part of the Archive Pack (`archive-pack`) and is installed on the first launch. If you removed it, install it again from Browse in the Extension panel.
 
 ## Source
 
