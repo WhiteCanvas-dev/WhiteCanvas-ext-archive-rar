@@ -1,4 +1,4 @@
 {
   "archiveRar.manifest.name": "RAR/CBR Archive Handler",
-  "archiveRar.manifest.description": "Expands RAR and CBR archives virtually and adds the images and videos inside to the library. Runs on the Native Runtime and includes the official UnRAR (freeware) as a sidecar."
+  "archiveRar.manifest.description": "Lets you view the images inside RAR and CBR archives without extracting them."
 }
