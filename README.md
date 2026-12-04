@@ -1,6 +1,6 @@
 **English** | [日本語](README.ja.md)
 
-# RAR/CBR アーカイブハンドラ
+# RAR/CBR Archive Handler
 
 Lets WhiteCanvas handle RAR and CBR archives the same way as ZIP. The images and videos inside can be registered as individual items without extracting the archive.
 
